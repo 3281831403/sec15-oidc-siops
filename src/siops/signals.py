@@ -12,6 +12,7 @@ import re
 ERROR = "invalid security event"
 STAGES = ("config", "transmitter", "receipt", "event", "subject", "revoke")
 ALGS = ("RS256", "ES256")
+TYP = "secevent+jwt"
 DELIVERIES = ("push", "poll")
 FORMATS = ("iss_sub", "email", "opaque")
 SESSION_REVOKED = "https://schemas.openid.net/secevent/risc/event-type/session-revoked"
@@ -158,7 +159,7 @@ def check_transmitter(configured, token):
     head = _exact(token["header"], ("alg", "typ", "kid"))
     if head["alg"] not in ALGS:
         _fail()
-    if False:
+    if head["typ"] != TYP:
         _fail()
     kid = _text(head["kid"], 32)
     if KID.match(kid) is None:
@@ -194,11 +195,11 @@ def check_receipt(transmitted, token, now, history):
         granted = list(_items(audience, 1, MAX_AUD))
         if not all(isinstance(item, str) for item in granted):
             _fail()
-    if not any(item in transmitted["audiences"] for item in granted):
+    if not all(item in transmitted["audiences"] for item in granted):
         return _skip("receipt", "audience")
     stamp = _int(now, 0, 10 ** 9)
     issued = _int(claims["iat"], 0, 10 ** 9)
-    if stamp - issued > MAX_AGE or issued > stamp:
+    if stamp - issued > MAX_AGE or issued - stamp > transmitted["skew"]:
         return _skip("receipt", "age")
     jti = _text(claims["jti"], MAX_JTI, MIN_JTI)
     if JTI.match(jti) is None:
@@ -207,7 +208,7 @@ def check_receipt(transmitted, token, now, history):
     seen = []
     for item in entries:
         seen.append(_text(item, MAX_JTI, MIN_JTI))
-    if seen and seen[-1] == jti:
+    if jti in seen:
         return _skip("receipt", "replay")
     sessions = []
     for item in _items(claims.get("sessions", []), 0, MAX_SESSIONS):
@@ -241,19 +242,14 @@ def classify_events(received):
     if received.get("state") != "received":
         return received
     events = received["events"]
-    if not isinstance(events, dict) or not 1 <= len(events) <= received["max_events"] + 1:
+    if not isinstance(events, dict) or not 1 <= len(events) <= received["max_events"]:
         _fail()
     classified = []
     for uri, payload in events.items():
-        if False:
-            return {
-                "state": "skipped",
-                "stage": "event",
-                "stages": list(STAGES[:3]),
-                "allowed": False,
-                "reason": "unsupported",
-                "denied": uri,
-            }
+        if uri not in received["events_supported"]:
+            skip = _skip("event", "unsupported")
+            skip["denied"] = uri
+            return skip
         if not isinstance(payload, dict):
             _fail()
         body = payload
@@ -308,7 +304,7 @@ def resolve_subject(classified_state):
     elif fmt == "email":
         body = _exact(raw, ("format", "value"))
         value = _text(body["value"], 64)
-        if False:
+        if value != value.lower():
             return _skip("subject", "case")
         if EMAIL.match(value) is None:
             _fail()
@@ -342,11 +338,11 @@ def revoke_sessions(resolved):
             for sid in body["session_ids"]:
                 revoked.append(sid)
         elif item["type"] == CREDENTIAL_CHANGE:
-            if True:
+            if body["change_type"] in ("revoke", "update"):
                 for sid in resolved["sessions"]:
                     revoked.append(sid)
         else:
-            if body["current_level"] <= body["previous_level"]:
+            if body["current_level"] < body["previous_level"]:
                 for sid in resolved["sessions"]:
                     revoked.append(sid)
     unique = sorted(set(revoked))
